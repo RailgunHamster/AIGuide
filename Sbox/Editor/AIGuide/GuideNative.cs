@@ -21,13 +21,13 @@ internal static class GuideNative
     internal static bool Loaded => dispatch != null;
     /// <summary>Why the last load failed; null once loaded.</summary>
     internal static string LoadError;
-    internal static void Load(string libraryRoot, string projectRoot)
+    internal static void Load(string pluginRoot, string projectRoot)
     {
         if (dispatch != null) return;
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess) throw new PlatformNotSupportedException("AI Guide native UI requires Windows x64 and Qt 5.15.2.");
-        var source = Path.Combine(libraryRoot, "Editor", "AIGuide", "Native", "aiguide_qt5.dll");
+        var source = Path.Combine(pluginRoot, "Native", "aiguide_qt5.dll");
         if (!File.Exists(source)) throw new FileNotFoundException("AI Guide Qt adapter is missing; update the whole plugin directory.", source);
-        var info=Path.Combine(libraryRoot,"Editor","AIGuide","Native","BuildInfo.json");
+        var info=Path.Combine(pluginRoot,"Native","BuildInfo.json");
         if(!File.Exists(info))throw new FileNotFoundException("AI Guide native build information is missing; update the whole plugin directory.",info);
         var build=JsonNode.Parse(File.ReadAllText(info)).AsObject();
         if(!Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(source))).Equals(build["adapter_sha256"]?.GetValue<string>(),StringComparison.OrdinalIgnoreCase))

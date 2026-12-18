@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 param([Parameter(Mandatory)][string]$Project,[string]$BaseUrl='http://127.0.0.1:7660/mcp',[switch]$SkipHammer,[switch]$KeepFixture,[string]$ResultsPath)
 $ErrorActionPreference='Stop'
 $project=(Resolve-Path -LiteralPath $Project).Path
@@ -33,7 +33,7 @@ $fixture=$null;$token=[Guid]::NewGuid().ToString('N');$baseline=Join-Path $proje
 New-Item -ItemType Directory -Force -Path (Join-Path $project 'Tools')|Out-Null
 $localOnly=Join-Path $project ".aiguide-test-state/$token.txt"
 try{
-    Test 'MCP initialize, 17 guide schemas and optional debugger schemas' {Assert ((Rpc initialize @{protocolVersion='2025-11-25'}).serverInfo.name -eq 'sbox-ai-guide') 'server name';$expected=if(Test-Path -LiteralPath "$project/Libraries/AIDebug/.sbproj"){36}else{17};Assert ((Rpc 'tools/list').tools.Count -eq $expected) 'tool count'}
+    Test 'MCP initialize, 17 guide schemas and optional debugger schemas' {Assert ((Rpc initialize @{protocolVersion='2025-11-25'}).serverInfo.name -eq 'sbox-ai-guide') 'server name';$hasDebug=Exec 'return AppDomain.CurrentDomain.GetAssemblies().Any(a=>a.GetType("AIDebug.Sbox.EditorIntegration.DebugEditor")!=null);';$expected=if($hasDebug){36}else{17};Assert ((Rpc 'tools/list').tools.Count -eq $expected) "tool count (expected $expected)"}
     $initial=Tool editor_state;if($initial.ui.modal){throw 'Close the pre-existing editor modal before running tests; it is not a test fixture.'}
     Test 'editor context and scene hierarchy' {Assert ((Tool editor_state).project -eq $project) 'project';Assert ((Tool scene_tree @{depth=1}).children.Count -gt 0) 'scene tree'}
     Test 'project guide panel layout and recipe button' {
@@ -192,6 +192,29 @@ try{
         }
         finally { Native test_close_file_dialog; Tool guide_control @{action='stop'} }
     }
+    Test 'dialog steps focus their input and leave subsequent focus changes alone' {
+        try {
+            $dialog=Native test_second_fixture
+            $first=@{name='guideSecondButton';under=$dialog.ref}
+            $field=@{name='guideScrolledEdit';under=$dialog.ref}
+            Tool ui_guide @{steps=@(
+                @{target=$first;text='打开对话框';until='manual'},
+                @{target=$field;text='输入内容';until='manual'}
+            )}
+            Assert ((Tool ui_describe @{target=$first}).focused) 'dialog control did not receive keyboard focus'
+            Tool guide_control @{action='next'}
+            Start-Sleep -Milliseconds 1200
+            $s=Wait-Guide running 1
+            Assert ($s.presented_window -eq 'AI Guide second window' -and (Tool ui_describe @{target=$field}).focused) 'dialog input did not receive focus after scrolling'
+            $firstControl=Tool ui_describe @{target=$first}
+            Act focus $firstControl.ref
+            Start-Sleep -Milliseconds 550
+            Assert ((Tool ui_describe @{target=$first}).focused) 'timer stole focus back from another control'
+            Tool guide_control @{action='locate'}
+            Assert ((Tool ui_describe @{target=$field}).focused) 'locate did not restore dialog input focus'
+        }
+        finally { Tool guide_control @{action='stop'};Native test_close_second }
+    }
     Test 'restricted tutorial clicks block unrelated controls and allow explicit targets' {
         $count=@{name='guideCount';kind='control'}
         $before=[int](Find-One $count).text.Split(':')[-1]
@@ -217,6 +240,41 @@ try{
         Tool ui_guide @{steps=@(@{target=@{name='not-created-yet'};text='等待目标';until='manual'},@{target=$edit.locator;text='输入完成';until=@{text_contains=@{target=$edit.locator;text='done'}}},@{target=$button.locator;text='演示点击';action='click'})}
         Assert ((Tool guide_status).waiting) 'waiting flag';Tool guide_control @{action='next'};Act paste $edit.ref @{text='done'};Wait-Guide running 2
         Tool guide_control @{action='prev'};Assert ((Tool guide_status).index -eq 1) 'prev';Tool guide_control @{action='next'};Tool guide_control @{action='do_step'};Wait-Guide completed
+    }
+    Test 'camera gestures pass only in the permitted viewport' {
+        try {
+            $last=(Tool guide_status).log | Select-Object -Last 1
+            Tool ui_guide @{restrict_clicks=$true;steps=@(
+                @{target=$edit.locator;text='视口导航';until='manual';allow_navigation=@{name='guideIncrement';kind='control'}}
+            )}
+            Native test_user_click @{target=$button.ref;button='right'}
+            Native test_user_click @{target=$button.ref;button='middle'}
+            Native test_user_click @{target=$button.ref;alt=$true}
+            Assert (@((Tool guide_status).log|Where-Object {$_.seq -gt $last.seq -and $_.event -eq 'click_blocked'}).Count -eq 0) 'camera gesture was blocked'
+            Native test_user_click @{target=$button.ref}
+            $outside=Find-One @{name='guideSlider';kind='control'}
+            Native test_user_click @{target=$outside.ref;button='right'}
+            Assert (@((Tool guide_status).log|Where-Object {$_.seq -gt $last.seq -and $_.event -eq 'click_blocked'}).Count -eq 2) 'normal click or outside gesture escaped restriction'
+        }
+        finally { Tool guide_control @{action='stop'} }
+    }
+    Test 'restricted overlay distinguishes clickable and navigation-only areas' {
+        try {
+            $slider=Find-One @{name='guideSlider';kind='control'}
+            Tool ui_guide @{dim=$false;restrict_clicks=$true;steps=@(
+                @{target=$edit.locator;text='选择控件';until='manual';allow_navigation=@{name='guideIncrement';kind='control'}},
+                @{target=$edit.locator;text='允许操作';until='manual';allow=@(@{name='guideIncrement';kind='control'})}
+            )}
+            Assert ((Native test_overlay_alpha @{target=$edit.ref}) -eq 0) 'current control is shaded'
+            $nav=Native test_overlay_alpha @{target=$button.ref}
+            $blocked=Native test_overlay_alpha @{target=$slider.ref}
+            Assert ($nav -gt 0 -and $blocked -gt $nav -and $blocked -lt 255) 'blocked and navigation-only regions are not distinguishable'
+            Tool guide_control @{action='next'};Start-Sleep -Milliseconds 350
+            Assert ((Native test_overlay_alpha @{target=$button.ref}) -eq 0) 'allowed control stayed shaded'
+            Tool guide_control @{action='stop'}
+            Assert ((Native test_overlay_alpha @{target=$slider.ref}) -eq 0) 'mask stayed visible after stopping'
+        }
+        finally { Tool guide_control @{action='stop'} }
     }
     Test 'already visible panel skips menu steps and returned fields still require a commit' {
         try {
@@ -258,7 +316,8 @@ try{
         $stop=Tool rehearsal_stop @{rollback=$true;save_as=$recipe;texts=@('点击按钮','填入示例')}
         Assert ($stop.guide.steps.Count -eq 2) 'recorded steps';Assert ([IO.File]::ReadAllText($baseline) -eq 'before') 'existing file restore';Assert (!(Test-Path $created)) 'new file quarantine';Assert (!(Exec 'return Node("AI Guide Integration Object") != null;')) 'scene undo'
         Assert (Test-Path -LiteralPath "$project/Config/AIGuide/Recipes/$recipe.json") 'recipe must be saved in project config'
-        Assert (!(Test-Path -LiteralPath "$project/Libraries/AIGuide/Editor/AIGuide/Recipes/$recipe.json")) 'recipe must not modify Library'
+        $pluginRoot=Exec 'return typeof(AIGuide.Sbox.GuideHost).GetProperty("PluginRoot",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static).GetValue(null);'
+        Assert (!(Test-Path -LiteralPath "$pluginRoot/Recipes/$recipe.json")) 'recipe must not modify plugin directory'
         $recipes=Tool recipe_list;Assert (($recipes|Where-Object name -eq $recipe).source -eq 'project') 'project recipe listing';Assert (@($recipes|Where-Object source -eq builtin).Count -gt 0) 'built-in recipes'
         Tool recipe_play @{name=$recipe;title='回放测试'};Assert ((Tool guide_status).title -eq '回放测试') 'recipe overrides'
         Tool guide_control @{action='next'};Tool guide_control @{action='restart'};Wait-Guide running 0;Tool guide_control @{action='stop'}

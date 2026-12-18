@@ -28,7 +28,15 @@ AIGuide/
 
 1.3.4 允许教程限制点击范围。高亮目标、步骤明确允许的控件和教程导航按钮仍可操作。
 
-## 标准 Library
+1.3.6 移除对 `Editor.MapDoc` / `Editor.MapEditor` 的硬编译依赖（改为可选反射探测，兼容上游移除 Hammer 后的纯 Scene 引擎，同时在仍含 Hammer 的旧引擎上保留兼容）；适配 s&box `26.12.17`（Iteration 17 移除 `Libraries/` 项目系统）——支持直接挂载到项目 `Editor/` 子目录自动定位插件目录（旧引擎仍兼容 `Libraries/AIGuide/`）；`open_assets` 新增 `.scene` 打开等待与 26.12.17 Material Editor 2 检查器识别；补充 `allow_navigation` 视口相机手势放行、对话框自动聚焦与限制遮罩区分；并验证支持 s&box `26.12.17`（`.NET 11` / Qt 5.15.2）。
+
+## 挂载方式（s&box 26.12.17+ 与旧版 Library）
+
+s&box `26.12.17`（Iteration 17）移除了 `Libraries/` Library 项目系统，只编译游戏项目的 `Code/` 与 `Editor/`。
+- **s&box `26.12.17` 及以上**：通过 Verso Git 依赖把本仓库 `Sbox/Editor/AIGuide` 映射到项目的 `Editor/` 下（如 `Editor/AIGuide/`，注意不要被 `.sbproj` 的 `Metadata.Compiler.IgnoreFolders` 排除）。`GuideHost.PluginRoot` 会自动定位当前源码目录并加载同级 `ToolDefinitions.json`、`Native/` 与 `Recipes/`。
+- **旧版 s&box（`< 26.12.17`）**：继续支持 `Sbox/.sbproj` 声明的 `railgunhamster.aiguide` Library（映射到 `Libraries/AIGuide/`）。
+
+## 标准 Library（旧版兼容）
 
 `Sbox/.sbproj` 声明 `railgunhamster.aiguide` Library。项目使用 Verso Git 依赖，将本仓库 `Sbox/` 映射到 `Libraries/AIGuide/`，固定到锁文件指定的提交。
 

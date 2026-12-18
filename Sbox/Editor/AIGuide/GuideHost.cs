@@ -15,7 +15,7 @@ namespace AIGuide.Sbox;
 /// <summary>Project editor plugin. Native UI continues to work inside Qt modal loops.</summary>
 public static class GuideHost
 {
-    public const string Version = "1.3.5";
+    public const string Version = "1.3.6";
     private static readonly ConcurrentQueue<Action> main = new();
     private static GuideTransport transport;
     private static string root;
@@ -34,9 +34,32 @@ public static class GuideHost
     private static System.Reflection.FieldInfo allObjectsField;
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ControlWidget,string> annotated=new();
     internal static string Root => root ?? Path.GetFullPath(Project.Current.GetRootPath());
-    internal static string LibraryRoot => EditorUtility.Projects.GetAll()
-        .FirstOrDefault(p => p.Config.FullIdent == "railgunhamster.aiguide")?.GetRootPath()
-        ?? throw new DirectoryNotFoundException("AI Guide library is missing. Finish the Verso project update before opening the editor.");
+    internal static string PluginRoot => ResolvePluginRoot();
+    internal static string LibraryRoot => PluginRoot;
+    private static string SourceFilePath([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
+    private static string ResolvePluginRoot()
+    {
+        var sourceDir = Path.GetDirectoryName(SourceFilePath());
+        if (!string.IsNullOrEmpty(sourceDir) && File.Exists(Path.Combine(sourceDir, "ToolDefinitions.json")))
+            return sourceDir;
+        var library = EditorUtility.Projects.GetAll()
+            .FirstOrDefault(p => p.Config.FullIdent == "railgunhamster.aiguide")?.GetRootPath();
+        if (!string.IsNullOrEmpty(library))
+        {
+            var libPlugin = Path.Combine(library, "Editor", "AIGuide");
+            if (Directory.Exists(libPlugin)) return libPlugin;
+        }
+        foreach (var candidate in new[]
+        {
+            Path.Combine(Root, "Editor", "AIGuide"),
+            Path.Combine(Root, "Libraries", "AIGuide", "Editor", "AIGuide")
+        })
+        {
+            if (File.Exists(Path.Combine(candidate, "ToolDefinitions.json")))
+                return candidate;
+        }
+        throw new DirectoryNotFoundException("AI Guide plugin directory is missing. Ensure AIGuide is installed under Editor/ (s&box 26.12.17+) or Libraries/AIGuide/ (legacy).");
+    }
     internal static string Data => Path.Combine(Root, ".ai_guide");
     internal static JsonObject Config { get; private set; } = new();
     public static string Address => $"http://127.0.0.1:{Config.I("port",7660)}/mcp";
@@ -74,7 +97,7 @@ public static class GuideHost
             if(!GuideNative.Loaded&&DateTime.UtcNow>=nextNativeAttempt)
             {
                 var previous=GuideNative.LoadError;
-                try{GuideNative.Load(LibraryRoot, root);GuideNative.LoadError=null;}
+                try{GuideNative.Load(PluginRoot, root);GuideNative.LoadError=null;}
                 catch(Exception e){GuideNative.LoadError=e.GetBaseException().Message;nextNativeAttempt=DateTime.UtcNow.AddSeconds(10);if(previous!=GuideNative.LoadError)Log.Warning("AI Guide native UI unavailable: "+GuideNative.LoadError);}
                 changed|=previous!=GuideNative.LoadError||GuideNative.Loaded;
                 initializationError=GuideNative.LoadError;
@@ -101,9 +124,9 @@ public static class GuideHost
         var selected=new JsonArray();
         if(s is not null)foreach(var o in s.Selection.OfType<GameObject>()){selected.Add(o.Id.ToString());selected.Add(o.Name);}
         var inspecting=new JsonArray();var inspected=EditorUtility.InspectorObject;
-        if(inspected!=null){inspecting.Add(inspected.GetType().FullName);inspecting.Add(inspected.ToString());if(inspected is GameObject go){inspecting.Add(go.Id.ToString());inspecting.Add(go.Name);}if(inspected is Component component)inspecting.Add(component.Id.ToString());if(inspected is Editor.MapDoc.MapNode node){if(GuideCompatibility.NodeId(node) is {} nodeId)inspecting.Add(nodeId.ToString());inspecting.Add(node.Name);}}
-        JsonObject hammer=null;if(Editor.MapEditor.Hammer.Open&&Editor.MapEditor.Hammer.ActiveMap is {} map){var nodes=Editor.MapEditor.Selection.All.ToArray();foreach(var node in nodes){if(GuideCompatibility.NodeId(node) is {} nodeId)selected.Add(nodeId.ToString());selected.Add(node.Name);}hammer=new(){["file"]=map.PathName,["modified"]=GuideCompatibility.HammerModified(typeof(Editor.MapEditor.Hammer)),["selection_mode"]=Editor.MapEditor.Selection.SelectMode.ToString(),["current_material"]=Editor.MapEditor.Hammer.CurrentMaterial?.ResourcePath,["selected"]=GJson.Node(nodes.Select(n=>new{NodeId=GuideCompatibility.NodeId(n),n.Name}))};}
-        return new JsonObject { ["project"]=Root,["selected"]=selected,["main_screen"]=Editor.MapEditor.Hammer.Window?.IsActiveWindow==true?"Hammer":s?.Scene?.Name??"",["inspecting"]=inspecting,["scene"]=s?.Scene?.Source?.ResourcePath,["open_scenes"]=GJson.Node(SceneEditorSession.All.Select(x=>new{path=x.Scene?.Source?.ResourcePath,name=x.Scene?.Name,modified=x.HasUnsavedChanges})),["hammer"]=hammer,["playing"]=Game.IsPlaying };
+        if(inspected!=null){inspecting.Add(inspected.GetType().FullName);inspecting.Add(inspected.ToString());if(inspected is GameObject go){inspecting.Add(go.Id.ToString());inspecting.Add(go.Name);}if(inspected is Component component)inspecting.Add(component.Id.ToString());if(GuideCompatibility.IsMapNode(inspected,out var nodeName,out var nodeId)){if(nodeId is not null)inspecting.Add(nodeId.Value.ToString());if(!string.IsNullOrEmpty(nodeName))inspecting.Add(nodeName);}}
+        var hammer=GuideCompatibility.ReadHammerContext(selected);
+        return new JsonObject { ["project"]=Root,["selected"]=selected,["main_screen"]=GuideCompatibility.IsHammerWindowActive()?"Hammer":s?.Scene?.Name??"",["inspecting"]=inspecting,["scene"]=s?.Scene?.Source?.ResourcePath,["open_scenes"]=GJson.Node(SceneEditorSession.All.Select(x=>new{path=x.Scene?.Source?.ResourcePath,name=x.Scene?.Name,modified=x.HasUnsavedChanges})),["hammer"]=hammer,["playing"]=Game.IsPlaying };
     }
     /// <summary>Annotate managed inspector controls for the native Qt tree, including their child editors.</summary>
     /// <remarks>Reads every live ControlWidget's property value, so it runs at most once a second and only
@@ -127,7 +150,7 @@ public static class GuideHost
     }
     internal static JsonNode EditorState()=>new JsonObject { ["version"]=Version,["project"]=Root,["editor"]=Context(),["ui"]=GuideNative.Loaded?GuideNative.Call("state"):null,["native"]=GuideNative.Loaded?GuideNative.Call("info"):new JsonObject{["error"]=GuideNative.LoadError},["transport"]=Address,["rehearsing"]=rehearsal!=null };
     private static string RecipeDir=>Path.Combine(Root,"Config","AIGuide","Recipes");
-    private static string BuiltInRecipeDir=>Path.Combine(LibraryRoot,"Editor","AIGuide","Recipes");
+    private static string BuiltInRecipeDir=>Path.Combine(PluginRoot,"Recipes");
     private static string RecipePath(string name)
     {
         if(string.IsNullOrWhiteSpace(name)||name.IndexOfAny(Path.GetInvalidFileNameChars())>=0||name.Contains("..")||name.Contains('/')||name.Contains('\\'))throw new ArgumentException("Recipe name must be one file name without an extension or path.");
@@ -157,13 +180,20 @@ public static class GuideHost
         {
             var path=entry.GetValue<string>().Replace('\\','/');
             if(Path.IsPathRooted(path)||path.Split('/').Any(p=>p==".."))throw new ArgumentException("Tutorial assets must use project resource paths.");
+            var extension=Path.GetExtension(path).ToLowerInvariant();
+            if(extension==".vmap"&&!GuideCompatibility.HammerAvailable)throw new NotSupportedException("当前引擎不含 Hammer，无法打开旧地图资源："+path);
             await Main(()=>{var asset=Editor.AssetSystem.FindByPath(path)??throw new FileNotFoundException("教程需要的资源不存在："+path);asset.OpenInEditor();return true;});
-            var extension=Path.GetExtension(path);if(extension!=".vmap"&&extension!=".vmat")continue;
+            if(extension!=".scene"&&extension!=".vmap"&&extension!=".vmat")continue;
             var until=DateTime.UtcNow.AddSeconds(15);var ready=false;
             do
             {
-                if(extension==".vmap")ready=await Main(()=>Editor.MapEditor.Hammer.Open&&Editor.MapEditor.Hammer.ActiveMap is {} map&&map.PathName.Replace('\\','/').EndsWith(path,StringComparison.OrdinalIgnoreCase));
-                else{var found=(await GuideNative.Async("find",new(){["class"]="CQMaterialEditor",["text"]=Path.GetFileNameWithoutExtension(path),["kind"]="control"})).AsObject();ready=found.I("total")>0;}
+                if(extension==".scene")ready=await Main(()=>SceneEditorSession.Active?.Scene?.Source?.ResourcePath?.Replace('\\','/').EndsWith(path,StringComparison.OrdinalIgnoreCase)==true);
+                else if(extension==".vmap")ready=await Main(()=>GuideCompatibility.TryGetActiveHammerMap(out _,out var activeMap)&&activeMap.Replace('\\','/').EndsWith(path,StringComparison.OrdinalIgnoreCase));
+                else
+                {
+                    ready=await Main(()=>EditorUtility.InspectorObject is Editor.Asset inspectedAsset&&(inspectedAsset.Path?.Replace('\\','/').EndsWith(path,StringComparison.OrdinalIgnoreCase)==true||inspectedAsset.RelativePath?.Replace('\\','/').EndsWith(path,StringComparison.OrdinalIgnoreCase)==true));
+                    if(!ready){var found=(await GuideNative.Async("find",new(){["class"]="CQMaterialEditor",["text"]=Path.GetFileNameWithoutExtension(path),["kind"]="control"})).AsObject();ready=found.I("total")>0;}
+                }
                 if(!ready)await Task.Delay(100);
             }while(!ready&&DateTime.UtcNow<until);
             if(!ready)throw new TimeoutException("等待教程资源窗口超时："+path+"。请先处理当前保存或提示对话框。");

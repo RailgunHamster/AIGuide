@@ -8,9 +8,12 @@ AI Guide 让本地 AI 读取编辑器界面、操作控件、标出按钮，并�
 
 ## 1. 依赖更新、启动与配置
 
-团队项目将原 Git 仓库的 `Sbox/` 通过 Verso 依赖映射到 `Libraries/AIGuide/`，其中 `.sbproj` 声明标准 Library。成员获取完整更新后打开编辑器即可使用，无需脚本、IDE 或手动设置。s&box 自动编译 Library 自己的 `Editor/`，源码版本由 Verso 管理。
+- **s&box `26.12.17` 及以上**：上游 Iteration 17 已移除 `Libraries/` 项目系统。团队项目可通过 Verso Git 依赖把 `Sbox/Editor/AIGuide` 映射到主项目的 `Editor/` 下（例如 `Editor/AIGuide/`，并确认 `.sbproj` 的 `Metadata.Compiler.IgnoreFolders` 未排除该目录），由编辑器随项目 `Editor/` 一起编译加载。
+- **旧版 s&box（`< 26.12.17`）**：继续兼容将 `Sbox/` 通过 Verso 依赖映射到 `Libraries/AIGuide/` 作为标准 Library 加载。
 
-原生适配 DLL 位于 Library 内的 `Editor/AIGuide/Native/`，与 `BuildInfo.json` 一同提供。加载时检查 DLL 哈希及 Qt 模块组合，运行缓存写主项目 `.ai_guide/`。支持 Steam 官方 `26.10.27c`、LTN `387a5b026` 和 `BuildInfo.json` 中记录的旧 Qt 组合。缺少便利成员的旧 SDK 通过能力适配。
+成员获取完整更新后打开编辑器即可使用，无需脚本、IDE 或手动设置。`GuideHost.PluginRoot` 会按当前源码位置自动定位 `ToolDefinitions.json`、`Native/` 与内置 `Recipes/`。
+
+原生适配 DLL 位于 Library 内的 `Editor/AIGuide/Native/`，与 `BuildInfo.json` 一同提供。加载时检查 DLL 哈希及 Qt 模块组合，运行缓存写主项目 `.ai_guide/`。支持 Steam 官方 `26.10.27c` / `26.12.17`、LTN `387a5b026` / `26.12.17` 和 `BuildInfo.json` 中记录的旧 Qt 组合。Hammer 与旧 SDK 便利接口均通过反射能力适配，不再产生硬编译依赖。
 
 项目教程仍位于 `Config/AIGuide/Recipes/`，同名教程覆盖内置示例。旧项目部署目录可由主项目自己的 `Metadata.Compiler.IgnoreFolders` 排除；Library 使用独立编译配置。更新前保存并关闭编辑器，由 Verso 完成依赖获取后再打开，避免进程驻留原生模块继续使用旧版本。
 
@@ -130,17 +133,19 @@ Invoke-RestMethod 'http://127.0.0.1:7660/mcp' -Method Post `
 }
 ```
 
-每步有编号、高亮、说明，以及上一步/下一步/定位/从头开始/退出按钮。教程面板显示准备中、启动结果或失败原因。开始、自动推进、上一步或下一步时，自动呈现目标所在窗口；等待中的目标出现后也会定位。窗口只在这些时机激活，不会每帧抢焦点；操作中切到其他窗口可用“定位”返回。目标被模态窗口阻挡时先等待该窗口处理。
+每步有编号、高亮、说明，以及上一步/下一步/定位/从头开始/退出按钮。教程面板显示准备中、启动结果或失败原因。开始、自动推进、上一步或下一步时，自动激活目标所在窗口。对话框出现时，其中可操作的当前目标会获得键盘焦点。切到其他窗口或控件后可用“定位”返回。目标被模态窗口阻挡时先激活该对话框并等待处理。
 
 未找到目标时等待；可选 `fallback` 查询用于原 locator 失效后的定位。`under` 指定的父窗口不存在时不会搜索其他窗口。Qt 树条目和普通滚动区域最多尝试三次滚动定位，不会自动展开折叠树或切换隐藏标签。原生材质行可用 `class:CQTextureControl,label:Color` 等语义定位，再在其下查找 `QLineEdit`。
 
-顶层 `activate_window` 默认 true，可关闭自动切窗。`open_assets` 是可选的项目资源路径列表，如 `maps/level1.vmap`，在捕获检查点后通过编辑器打开。每步 `project_path` 是主项目相对文件路径，进入时把当前同事机器上的完整路径放入剪贴板；普通 `clipboard` 用于贴图路径等固定文本。共享教程不要保存作者盘符、用户名或临时 `eN` 引用。
+顶层 `activate_window` 默认 true，可关闭自动切窗。`open_assets` 是可选的项目资源路径列表，如 `scenes/example.scene`、`materials/example.vmat`（含 Hammer 的旧引擎仍支持 `.vmap`），在捕获检查点后通过编辑器打开并等待就绪（`.vmat` 同时兼容 26.12.17 Material Editor 2 检查器与旧版 `CQMaterialEditor`）。每步 `project_path` 是主项目相对文件路径，进入时把当前同事机器上的完整路径放入剪贴板；普通 `clipboard` 用于贴图路径等固定文本。共享教程不要保存作者盘符、用户名或临时 `eN` 引用。
 
 从 1.3.3 起，步骤可设置 `"prefill": true`，让教程把 `project_path` 或 `clipboard` 的值填入可见、可编辑且唯一定位的单行输入框。每步只预填一次，保留用户已改过的文字。返回上一项时也保留现有内容。另存为仍由用户点击 Save，教程可用 `file_saved` 检查实际保存结果。
 
 从 1.3.4 起，可在教程或单步设置 `"restrict_clicks": true`。当前高亮目标和步骤 `allow` 中列出的控件可接收点击，例如另存为的 Save 和 Cancel，或应用材质所需的资源浏览器和地图视口。教程的上一项、下一项和退出照常使用。阻挡当前目标的模态对话框也可以关闭。
 
 从 1.3.5 起，步骤可用 `skip_if` 在面板已可见等情况下直接跳过开关菜单。用 `enabled` 检查控件是否可见且启用。输入步骤可设置 `confirm_on_return: false`，返回时重新核对提交值。
+
+开启点击限制时，半透明深灰表示本步不可点击，允许点击的控件保持原亮度。步骤通过 `allow_navigation` 放行视口导航时，视口显示浅灰，可转动相机，普通左键仍遵循步骤的点击规则。
 
 教程与演练期间临时使用 Qt 风格文件对话框，以便高亮文件名、保存等控件；停止或完成后恢复之前的对话框设置。
 

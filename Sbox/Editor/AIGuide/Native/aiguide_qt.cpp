@@ -95,15 +95,17 @@ struct Element {
         if(kind=="graphic")if(auto v=qobject_cast<QGraphicsView*>(w.data())){r={};for(auto g:v->scene()->items())if(quintptr(g)==graphic){r=v->mapFromScene(g->sceneBoundingRect()).boundingRect();break;}canvas=v->viewport();}
         return {canvas->mapToGlobal(r.topLeft()),r.size()};
     }
-    bool visible()const {
-        if(!alive()||!w->isVisible()||rect().isEmpty())return false;
-        if(action&&!action->isVisible())return false;
-        auto r=rect();for(QWidget*p=w;p;p=p->parentWidget()){if(!p->isVisible())return false;r=r.intersected(QRect(p->mapToGlobal({0,0}),p->size()));if(r.isEmpty())return false;if(p->isWindow())break;}return true;
+    QRect visibleRect()const {
+        if(!alive()||!w->isVisible()||(action&&!action->isVisible()))return {};
+        auto r=rect();for(QWidget*p=w;p;p=p->parentWidget()){if(!p->isVisible())return {};r=r.intersected(QRect(p->mapToGlobal({0,0}),p->size()));if(r.isEmpty())return {};if(p->isWindow())break;}return r;
     }
+    bool visible()const{return !visibleRect().isEmpty();}
 };
 class Overlay:public QWidget {
 public:
-    QVector<QPair<QRect,QString>> marks;QString caption;bool dim=false;
+    QVector<QPair<QRect,QString>> marks;
+    QRegion clickable,navigable;
+    bool dim=false,restricted=false;
     int showCount=0,hideCount=0,paintCount=0;
     // Hammer's GPU canvas has native child windows. Painting a translucent child
     // over it invalidates/occludes that canvas; use a compositor-owned tool window.
@@ -112,7 +114,17 @@ public:
     void hideEvent(QHideEvent*e)override{++hideCount;QWidget::hideEvent(e);}
     void draw(QPainter&p){
         p.setRenderHint(QPainter::Antialiasing);
-        if(dim){QPainterPath path;path.addRect(rect());for(auto&m:marks)path.addRoundedRect(QRectF(mapFromGlobal(m.first.topLeft()),m.first.size()).adjusted(-4,-4,4,4),5,5);path.setFillRule(Qt::OddEvenFill);p.fillPath(path,QColor(0,0,0,115));}
+        if(restricted){
+            const auto offset=-mapToGlobal(QPoint());
+            const auto clear=clickable.translated(offset);
+            const auto navigation=navigable.translated(offset).subtracted(clear);
+            p.save();
+            p.setClipRegion(QRegion(rect()).subtracted(clear).subtracted(navigation));
+            p.fillRect(rect(),QColor(85,85,85,155));
+            p.setClipRegion(navigation);
+            p.fillRect(rect(),QColor(85,85,85,75));
+            p.restore();
+        }else if(dim){QPainterPath path;path.addRect(rect());for(auto&m:marks)path.addRoundedRect(QRectF(mapFromGlobal(m.first.topLeft()),m.first.size()).adjusted(-4,-4,4,4),5,5);path.setFillRule(Qt::OddEvenFill);p.fillPath(path,QColor(0,0,0,115));}
         for(auto&m:marks){QRect r(mapFromGlobal(m.first.topLeft()),m.first.size());r=r.adjusted(-3,-3,3,3).intersected(rect().adjusted(3,3,-3,-3));if(r.isEmpty())continue;p.setPen(QPen(QColor("#ffb74d"),3));p.setBrush(Qt::NoBrush);p.drawRoundedRect(r,4,4);if(!m.second.isEmpty()){QRect tag(QPoint(qMax(3,r.left()),qMax(3,r.top()-23)),QSize(qMax(28,m.second.size()*9),22));p.fillRect(tag,QColor("#ffb74d"));p.setPen(Qt::black);p.drawText(tag,Qt::AlignCenter,m.second);}}
     }
     void paintEvent(QPaintEvent*)override{++paintCount;QPainter p(this);draw(p);}
@@ -128,12 +140,14 @@ public:
     // Per-step target cache. Resolving a query walks the editor UI tree; doing that several times per
     // 80 ms tick starved Hammer/material editor of GUI time (stalls, "not responding").
     int cachedStep=-1;qint64 cachedAt=0,nextCondition=0;Element cachedTarget;QPointer<QWidget>cachedScope;QString cachedError;bool cachedFallback=false;
+    qint64 nextMaskRefresh=0;
+    QVector<Element> maskAllowed,maskNavigation;
     // Within one RPC or tick, identical queries resolve once (steps reuse their target in `until`).
     struct Memo{Element e;QString error;};QHash<QString,Memo> memo;int memoDepth=0;bool ticking=false;QVector<Element> highlightCache;qint64 highlightAt=0;qint64 lastClickTime=-1;QPoint lastClickPos;
     struct MemoScope{Bridge*b;explicit MemoScope(Bridge*bridge):b(bridge){if(b->memoDepth++==0)b->memo.clear();}~MemoScope(){if(--b->memoDepth==0)b->memo.clear();}};
     QTimer timer;bool replay=false;int eventSequence=0,actionSequence=0;QHash<int,QJsonObject> actionResults;
-    Qt::MouseButtons acceptedPresses, blockedPresses;
-    QPointer<QWidget>fixture,secondFixture,fileFixture,hovered,presentedWindow;bool activationSucceeded=false,dialogOverride=false,previousDialogPolicy=false,rehearsing=false;
+    Qt::MouseButtons acceptedPresses, blockedPresses, navigationPresses;
+    QPointer<QWidget>fixture,secondFixture,fileFixture,hovered,presentedWindow,focusedDialogControl;bool activationSucceeded=false,dialogOverride=false,previousDialogPolicy=false,rehearsing=false;
     Bridge(){qApp->installEventFilter(this);connect(&timer,&QTimer::timeout,this,[this]{tick();});timer.start(80);}
     ~Bridge(){clear();}
     QString ref(Element e){if(!e.w)return {};int id=ids.value(e.w,0);if(!id){id=++seq;ids[e.w]=id;connect(e.w,&QObject::destroyed,this,[this,obj=e.w.data()]{ids.remove(obj);fieldCommits.remove(obj);});}QString r="e"+QString::number(id);if(e.kind!="control"){r+='.'+e.kind+':';if(e.index.isValid()){QStringList rows;for(auto i=QModelIndex(e.index);i.isValid();i=i.parent())rows.prepend(QString::number(i.row()));r+=rows.join(',')+':'+QString::number(e.index.column());}else if(e.action)r+=QString::number(quintptr(e.action.data()),16);else r+=QString::number(e.graphic?e.graphic:e.item);}refs[r]=e;return r;}
@@ -207,7 +221,7 @@ public:
         if(!fresh){MemoScope scope(this);cachedTarget=stepTarget(s);cachedError=targetError;cachedFallback=fallbackUsed;cachedScope=cachedTarget.w?cachedTarget.w->window():scopeWindow(s["target"]);cachedStep=step;cachedAt=now;}
         targetError=cachedError;fallbackUsed=cachedFallback;return cachedTarget;
     }
-    void invalidateTarget(){cachedStep=-1;cachedTarget={};cachedScope=nullptr;nextCondition=0;}
+    void invalidateTarget(){cachedStep=-1;cachedTarget={};cachedScope=nullptr;nextCondition=0;nextMaskRefresh=0;maskAllowed.clear();maskNavigation.clear();}
     void scrollIntoView(Element e){
         if(e.index.isValid()){if(auto v=qobject_cast<QAbstractItemView*>(e.w.data()))v->scrollTo(e.index);return;}
         for(auto p=e.w->parentWidget();p;p=p->parentWidget())if(auto area=qobject_cast<QAbstractScrollArea*>(p)){
@@ -222,19 +236,29 @@ public:
     }
     QString projectFile(QString relative){auto root=QDir::cleanPath(QDir::fromNativeSeparators(str(context,"project")));auto path=QDir::cleanPath(QDir(root).absoluteFilePath(relative));if(root.isEmpty()||!path.startsWith(root+"/",Qt::CaseInsensitive))throw std::runtime_error("Tutorial project_path must stay inside the current project");return path;}
     QWidget*scopeWindow(QJsonValue target){if(!target.isObject())return nullptr;auto q=target.toObject();if(q.contains("under")){try{auto e=resolve(q["under"],true);if(e.w)return e.w->window();}catch(...){}return scopeWindow(q["under"]);}return nullptr;}
-    void present(QWidget*window,bool force=false){
-        if(!window||own(window)||(!force&&presentedWindow==window)||!yes(lastGuide,"activate_window",true))return;
+    void present(QWidget*window,bool force=false,Element target={}){
+        if(!window||own(window)||!yes(lastGuide,"activate_window",true))return;
         if(auto modal=qApp->activeModalWidget())if(modal!=window&&!modal->isAncestorOf(window))return;
         if(auto popup=qApp->activePopupWidget())if(popup!=window&&!window->isAncestorOf(popup))return;
         // Never show() a hidden window: targets resolve hidden menus/dialogs too, and resurrecting them
         // outside their owner's exec()/popup() flow leaves Hammer in states it does not expect.
         if(!window->isVisible()||qobject_cast<QMenu*>(window)||window->windowType()==Qt::Popup)return;
-        if(window->isMinimized())window->showNormal();
-        window->raise();window->activateWindow();
-        auto hwnd=reinterpret_cast<HWND>(window->internalWinId());activationSucceeded=window->isActiveWindow();
-        if(hwnd){SetForegroundWindow(hwnd);activationSucceeded=GetForegroundWindow()==hwnd;if(!activationSucceeded){FLASHWINFO info{sizeof(FLASHWINFO),hwnd,FLASHW_TRAY,2,0};FlashWindowEx(&info);}}
-        presentedWindow=window;
-        log({{"event","window_presented"},{"window",window->windowTitle()},{"active",activationSucceeded},{"index",step}});
+        if(force||presentedWindow!=window){
+            if(window->isMinimized())window->showNormal();
+            window->raise();window->activateWindow();
+            auto hwnd=reinterpret_cast<HWND>(window->internalWinId());activationSucceeded=window->isActiveWindow();
+            if(hwnd){SetForegroundWindow(hwnd);activationSucceeded=GetForegroundWindow()==hwnd;if(!activationSucceeded){FLASHWINFO info{sizeof(FLASHWINFO),hwnd,FLASHW_TRAY,2,0};FlashWindowEx(&info);}}
+            presentedWindow=window;
+            log({{"event","window_presented"},{"window",window->windowTitle()},{"active",activationSucceeded},{"index",step}});
+        }
+        // Give an actual dialog's step control keyboard focus, including modeless tool dialogs.
+        if(qobject_cast<QDialog*>(window)||window->windowType()==Qt::Dialog||window==qApp->activeModalWidget()){
+            if(target.kind=="control"&&target.visible()&&target.w->window()==window&&
+               target.w->isEnabled()&&target.w->focusPolicy()!=Qt::NoFocus&&(force||focusedDialogControl!=target.w)){
+                focusedDialogControl=target.w;
+                target.w->setFocus(Qt::OtherFocusReason);
+            }
+        }
     }
     QJsonObject fallbackFor(Element e){
         if(!e.w)return {};auto root=e.w->window();while(qobject_cast<QMenu*>(root)&&root->parentWidget())root=root->parentWidget()->window();
@@ -264,9 +288,9 @@ public:
     }
     bool clickInside(const Element& element,QWidget* receiver,const QPoint& position)const
     {
-        if(!element.visible())return false;
-        if(element.kind=="control")return element.w==receiver||element.w->isAncestorOf(receiver);
-        return element.w->window()==receiver->window()&&element.rect().contains(position);
+        if(!element.visibleRect().contains(position)||element.w->window()!=receiver->window())return false;
+        if(!element.w->isEnabled()||(element.action&&!element.action->isEnabled()))return false;
+        return element.kind!="control"||element.w==receiver||element.w->isAncestorOf(receiver);
     }
     bool clickWithinRule(QJsonValue rule,QWidget* receiver,const QPoint& position)
     {
@@ -276,9 +300,26 @@ public:
         for(auto widget=receiver;widget;widget=widget->parentWidget())
         {
             if(match(Element{widget},query)&&
-               (!query.contains("under")||clickWithinRule(query["under"],widget->parentWidget(),position)))return true;
+               (!query.contains("under")||clickWithinRule(query["under"],widget->parentWidget(),position))&&
+               clickInside(Element{widget},receiver,position))return true;
         }
         return false;
+    }
+    QVector<Element> maskTargets(QJsonValue rule)
+    {
+        try{
+            const auto query=rule.toObject();
+            if(str(query,"kind")!="control")return {resolve(rule)};
+            QWidget* scope=nullptr;
+            if(query.contains("under")){
+                scope=resolve(query["under"]).w;
+                if(!scope)return {};
+            }
+            QVector<Element> result;
+            for(const auto& element:elements(scope,1,"control",&query))
+                if(match(element,query)&&(!query.contains("under")||element.w!=scope))result.append(element);
+            return result;
+        }catch(const std::exception&){return {};}
     }
     bool clickAllowed(QWidget* receiver,const QPoint& position)
     {
@@ -297,6 +338,16 @@ public:
         return modal&&(modal==receiver||modal->isAncestorOf(receiver))&&
             (!target.w||(modal!=target.w&& !modal->isAncestorOf(target.w)));
     }
+    bool navigationAllowed(QWidget* receiver,const QPoint& position,const QMouseEvent& mouse)
+    {
+        const auto target=steps[step].toObject().value("allow_navigation");
+        if(target.isUndefined()||qApp->activeModalWidget())return false;
+        const auto button=mouse.button();
+        if(button!=Qt::RightButton&&button!=Qt::MiddleButton&&
+           !(button==Qt::LeftButton&&mouse.modifiers().testFlag(Qt::AltModifier)))return false;
+        try{return clickWithinRule(target,receiver,position);}
+        catch(const std::exception&){return false;}
+    }
     bool blockMouse(QObject* receiver,QEvent* event)
     {
         if(synthetic.contains(event))return false;
@@ -314,16 +365,20 @@ public:
         const auto button=mouse?mouse->button():Qt::NoButton;
         if(type==QEvent::MouseButtonRelease)
         {
+            navigationPresses.setFlag(button,false);
             if(blockedPresses.testFlag(button)){blockedPresses.setFlag(button,false);return true;}
             if(acceptedPresses.testFlag(button)){acceptedPresses.setFlag(button,false);return false;}
         }
         if(!restricted||!widget||own(widget))return false;
-        const auto allowed=clickAllowed(widget,position);
+        const bool navigation=mouse&&(navigationPresses.testFlag(button)||navigationAllowed(widget,position,*mouse));
+        const auto allowed=navigation||clickAllowed(widget,position);
         if(type==QEvent::MouseButtonPress||type==QEvent::MouseButtonDblClick)
         {
+            // Qt may propagate an ignored viewport press to its parent widget.
+            navigationPresses.setFlag(button,navigation);
             acceptedPresses.setFlag(button,allowed);
             blockedPresses.setFlag(button,!allowed);
-            if(!allowed)log({{"event","click_blocked"},{"index",step}});
+            if(!allowed)log({{"event","click_blocked"},{"index",step},{"target_class",widget->metaObject()->className()}});
         }
         return !allowed;
     }
@@ -497,7 +552,7 @@ public:
         field->insert(value);
         log({{"event","prefill"},{"index",step}});
     }
-    void enterStep(bool previous=false){invalidateTarget();MemoScope scope(this);dialogPolicy();entered=QDateTime::currentMSecsSinceEpoch();pendingClick=0;scrollTries=0;nextScroll=0;nextFileCheck=0;preSatisfied=false;manualConfirmation=false;prefillDone=previous;presentedWindow=nullptr;activationSucceeded=false;currentElement={};targetError.clear();if(step<steps.size()){auto s=steps[step].toObject();try{preSatisfied=condition(s["until"]);}catch(...){}manualConfirmation=(previous&&yes(s,"confirm_on_return",true))||(preSatisfied&&!yes(s,"prefill"));if(s.contains("project_path")||s.contains("clipboard"))qApp->clipboard()->setText(stepInput(s));}log({{"event","step_enter"},{"index",step}});}
+    void enterStep(bool previous=false){invalidateTarget();MemoScope scope(this);dialogPolicy();entered=QDateTime::currentMSecsSinceEpoch();pendingClick=0;scrollTries=0;nextScroll=0;nextFileCheck=0;preSatisfied=false;manualConfirmation=false;prefillDone=previous;presentedWindow=nullptr;focusedDialogControl=nullptr;activationSucceeded=false;currentElement={};targetError.clear();if(step<steps.size()){auto s=steps[step].toObject();try{preSatisfied=condition(s["until"]);}catch(...){}manualConfirmation=(previous&&yes(s,"confirm_on_return",true))||(preSatisfied&&!yes(s,"prefill"));if(s.contains("project_path")||s.contains("clipboard"))qApp->clipboard()->setText(stepInput(s));}log({{"event","step_enter"},{"index",step}});}
     void advance(QString why){if(state!="running")return;log({{"event","advanced"},{"index",step},{"how",why}});step++;if(step>=steps.size()){state="completed";dialogPolicy();clearOverlays();if(bubble)bubble->hide();}else enterStep();}
     void clearOverlays(){for(auto o:overlays)if(o)o->hide();}
     void clear(){clearOverlays();if(bubble)bubble->hide();highlights={};highlightCache.clear();state="stopped";dialogPolicy();}
@@ -514,7 +569,15 @@ public:
             while(step>0&&shouldSkip(steps[step].toObject()))--step;
             state="running";enterStep(true);
         }
-        else if(action=="locate"){if(state=="running"&&step<steps.size()){auto s=steps[step].toObject();auto e=targetFor(s,true);present(e.w?e.w->window():cachedScope.data(),true);if(e.w)scrollIntoView(e);}return status();}
+        else if(action=="locate"){
+            if(state=="running"&&step<steps.size()){
+                auto e=targetFor(steps[step].toObject(),true);
+                auto window=e.w?e.w->window():cachedScope.data();
+                if(auto modal=qApp->activeModalWidget();modal&&modal!=window&&!modal->isAncestorOf(window))present(modal,true);
+                else{if(e.w)scrollIntoView(e);present(window,true,e);}
+            }
+            return status();
+        }
         else if(action=="restart"||action=="restart_clean"){if(human&&!restartArmed){restartArmed=true;log({{"event","restart_armed"}});}else {restartArmed=false;log({{"event","restart_requested"}});if(!human){step=0;state="running";enterStep();}}}
         else if(action=="do_step"){if(step>=steps.size())throw std::runtime_error("No current step");auto s=steps[step].toObject();auto a=s["action"].isObject()?s["action"].toObject():QJsonObject{{"action",str(s,"action","click")}};a["target"]=s["target"];act(a);advance("agent_did_step");}
         else if(action!="next")throw std::runtime_error("Unknown guide control");return status();
@@ -523,6 +586,8 @@ public:
         // A nested event loop (modal exec, drag, processEvents inside editor code) can fire the timer again.
         if(ticking)return;ticking=true;struct Reset{bool&flag;~Reset(){flag=false;}} reset{ticking};MemoScope scope(this);
         QVector<QPair<Element,QString>> marks;QWidget*root=nullptr;QString caption;
+        const bool restricted=clicksRestricted();
+        QHash<QWidget*,QRegion> clickable,navigable;
         if(markUntil>QDateTime::currentMSecsSinceEpoch()){
             // Highlights may last indefinitely (duration_ms:0); refresh their targets twice a second.
             auto now=QDateTime::currentMSecsSinceEpoch();bool stale=now-highlightAt>=500||highlightCache.size()!=highlights.size();for(auto&e:highlightCache)if(!e.alive())stale=true;
@@ -533,26 +598,56 @@ public:
             auto now=QDateTime::currentMSecsSinceEpoch();if(pendingClick&&now-pendingClick>=120){advance("click");return;}
             auto s=steps[step].toObject();
             if(now>=nextCondition&&shouldSkip(s)){advance("skip");return;}
-            auto e=targetFor(s);currentElement=e;present(e.w?e.w->window():cachedScope.data());
-            auto modal=qApp->activeModalWidget();bool blocked=e.w&&modal&&modal!=e.w->window()&&!modal->isAncestorOf(e.w);
+            auto e=targetFor(s);currentElement=e;
+            auto window=e.w?e.w->window():cachedScope.data();
+            auto modal=qApp->activeModalWidget();
+            const bool blocked=modal&&modal!=window&&!modal->isAncestorOf(window);
+            if(blocked)present(modal);
+            else present(window,false,e);
             if(!blocked)prefill(s,e);
             // Conditions may walk the UI too; four checks a second are plenty for a human-paced tutorial.
             if(now>=nextCondition){nextCondition=now+250;if(!manualConfirmation)try{if(condition(s["until"])){advance("condition");return;}}catch(const std::exception&ex){targetError=QString::fromUtf8(ex.what());}}
-            if(e.w&&e.visible()&&!blocked){marks.append({e,QString::number(step+1)});root=e.w->window();lastGuide["waiting"]=false;}else{lastGuide["waiting"]=true;if(e.w&&!blocked&&yes(lastGuide,"auto_scroll",true)&&scrollTries<3&&now>=nextScroll){++scrollTries;nextScroll=now+300;scrollIntoView(e);}root=modal?modal:qApp->activeWindow();if(blocked){present(modal);marks.append({Element{modal},QString::number(step+1)});}}
+            if(e.w&&e.visible()&&!blocked){marks.append({e,QString::number(step+1)});root=e.w->window();lastGuide["waiting"]=false;}else{lastGuide["waiting"]=true;if(e.w&&!blocked&&yes(lastGuide,"auto_scroll",true)&&scrollTries<3&&now>=nextScroll){++scrollTries;nextScroll=now+300;scrollIntoView(e);}root=modal?modal:qApp->activeWindow();if(blocked)marks.append({Element{modal},QString::number(step+1)});}
             while(root&&own(root))root=root->parentWidget();
             if(root)root=root->window();
             caption=QString("%1  %2/%3\n%4%5").arg(title).arg(step+1).arg(steps.size()).arg(str(s,"text")).arg(blocked?"\n当前对话框阻挡目标，请先完成或取消它；教程会等待。":manualConfirmation?"\n当前条件已满足或已返回此步，点击高亮处或下一步继续。":(!e.w||!e.visible()?"\n等待目标显露… "+targetError:""));
-            if(clicksRestricted())caption+="\n本步仅允许点击相关控件。";
+            if(restricted){
+                const auto addRegion=[](QHash<QWidget*,QRegion>& regions,const Element& item){
+                    const auto rect=item.visibleRect();
+                    if(!rect.isEmpty()&&item.w->isEnabled()&&(!item.action||item.action->isEnabled()))
+                        regions[item.w->window()]|=rect;
+                };
+                if(blocked)addRegion(clickable,Element{modal});
+                else{
+                    if(!fallbackUsed)addRegion(clickable,e);
+                    if(now>=nextMaskRefresh){
+                        nextMaskRefresh=now+250;
+                        maskAllowed.clear();
+                        for(const auto& rule:s["allow"].toArray())maskAllowed+=maskTargets(rule);
+                        maskNavigation=s.contains("allow_navigation")?maskTargets(s["allow_navigation"]):QVector<Element>{};
+                    }
+                    for(const auto& item:maskAllowed)
+                        if(!modal||item.w&&(item.w->window()==modal||modal->isAncestorOf(item.w)))addRegion(clickable,item);
+                    if(!modal)for(const auto& item:maskNavigation)addRegion(navigable,item);
+                }
+                caption+="\n灰色区域不可点击。";
+                if(!navigable.isEmpty())caption+=" 浅灰视口可转动相机。";
+            }
         }else if(!marks.isEmpty())caption=markText;
         QHash<QWidget*,QVector<QPair<QRect,QString>>> grouped;
-        for(auto mark:marks)if(mark.first.visible())grouped[mark.first.w->window()].append({mark.first.rect(),mark.second});
+        for(auto mark:marks)if(mark.first.visible())grouped[mark.first.w->window()].append({mark.first.visibleRect(),mark.second});
+        if(restricted)for(auto win:roots())if(win->isVisible()&&!win->isMinimized()&&
+            (win->windowType()!=Qt::Popup||grouped.contains(win)||clickable.contains(win)))grouped[win];
         for(auto win:grouped.keys())if(!overlays.value(win)){overlays[win]=new Overlay(win);connect(win,&QObject::destroyed,this,[this,win]{overlays.remove(win);});}
         for(auto it=overlays.begin();it!=overlays.end();++it)if(auto overlay=it.value()){
             auto win=it.key();auto next=grouped.value(win);
-            if(next.isEmpty()||!win->isVisible()||win->isMinimized()){if(overlay->isVisible())overlay->hide();continue;}
+            if(!grouped.contains(win)||!win->isVisible()||win->isMinimized()){if(overlay->isVisible())overlay->hide();continue;}
             bool nextDim=state=="running"&&dim;
-            bool changed=overlay->marks!=next||overlay->dim!=nextDim;
-            overlay->marks=next;overlay->dim=nextDim;
+            const auto nextClickable=clickable.value(win),nextNavigable=navigable.value(win);
+            bool changed=overlay->marks!=next||overlay->dim!=nextDim||overlay->restricted!=restricted||
+                overlay->clickable!=nextClickable||overlay->navigable!=nextNavigable;
+            overlay->marks=next;overlay->dim=nextDim;overlay->restricted=restricted;
+            overlay->clickable=nextClickable;overlay->navigable=nextNavigable;
             QRect geometry(win->mapToGlobal(QPoint(0,0)),win->size());
             if(overlay->geometry()!=geometry)overlay->setGeometry(geometry);
             if(!overlay->isVisible()){overlay->show();overlay->raise();}
@@ -572,6 +667,16 @@ public:
                 out.append(QJsonObject{{"tool_window",overlay->isWindow()},{"input_transparent",bool(style&WS_EX_TRANSPARENT)},{"no_activate",bool(style&WS_EX_NOACTIVATE)},{"layered",bool(style&WS_EX_LAYERED)},{"geometry_matches",overlay->geometry()==QRect(owner->mapToGlobal(QPoint(0,0)),owner->size())},{"shows",overlay->showCount},{"hides",overlay->hideCount},{"paints",overlay->paintCount}});
             }
             return QJsonObject{{"overlays",out},{"focus",qApp->focusWidget()?ref(Element{qApp->focusWidget()}):QString()}};
+        }
+        if(command=="test_overlay_alpha"){
+            const auto target=resolve(a["target"]);
+            if(!target.visible())throw std::runtime_error("Overlay sample target is hidden");
+            auto overlay=overlays.value(target.w->window());
+            if(!overlay||!overlay->isVisible())return 0;
+            QImage pixel(1,1,QImage::Format_ARGB32_Premultiplied);
+            pixel.fill(Qt::transparent);
+            {QPainter painter(&pixel);painter.translate(-overlay->mapFromGlobal(target.visibleRect().center()));overlay->draw(painter);}
+            return pixel.pixelColor(0,0).alpha();
         }
         if(command=="test_fixture"){
             if(fixture){fixture->show();fixture->raise();return describe(Element{fixture});}
@@ -593,7 +698,13 @@ public:
         if(command=="test_close_second"){if(secondFixture)delete secondFixture.data();return true;}
         if(command=="test_active_window")return qApp->activeWindow()?qApp->activeWindow()->windowTitle():QString();
         if(command=="test_user_click"){
-            auto e=resolve(a["target"]);if(!e.w)throw std::runtime_error("Fixture target not found");QPoint p=e.rect().center();QMouseEvent down(QEvent::MouseButtonPress,e.w->mapFromGlobal(p),p,Qt::LeftButton,Qt::LeftButton,{}),up(QEvent::MouseButtonRelease,e.w->mapFromGlobal(p),p,Qt::LeftButton,{},{});QApplication::sendEvent(e.w,&down);QApplication::sendEvent(e.w,&up);return true;
+            auto e=resolve(a["target"]);if(!e.w)throw std::runtime_error("Fixture target not found");
+            const auto button=str(a,"button")=="right"?Qt::RightButton:str(a,"button")=="middle"?Qt::MiddleButton:Qt::LeftButton;
+            const auto mods=yes(a,"alt")?Qt::AltModifier:Qt::NoModifier;
+            const auto p=e.rect().center();
+            QMouseEvent down(QEvent::MouseButtonPress,e.w->mapFromGlobal(p),p,button,button,mods);
+            QMouseEvent up(QEvent::MouseButtonRelease,e.w->mapFromGlobal(p),p,button,{},mods);
+            QApplication::sendEvent(e.w,&down);QApplication::sendEvent(e.w,&up);return true;
         }
         if(command=="test_user_key"){
             auto e=resolve(a["target"]);if(!e.w)throw std::runtime_error("Fixture target not found");auto combo=parseKey(str(a,"keys"));QKeyEvent down(QEvent::KeyPress,combo.first,combo.second),up(QEvent::KeyRelease,combo.first,combo.second);QApplication::sendEvent(e.w,&down);QApplication::sendEvent(e.w,&up);return true;

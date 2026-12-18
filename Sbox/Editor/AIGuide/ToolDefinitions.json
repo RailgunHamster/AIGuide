@@ -4,7 +4,7 @@
     "annotations": {
       "readOnlyHint": true
     },
-    "description": "s&box editor context: project, active/open scenes, selection, Hammer map, visible Qt windows, focus and tutorial.",
+    "description": "s&box editor context: project, active/open scenes, selection, optional legacy Hammer map (when supported by the engine), visible Qt windows, focus and tutorial.",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -371,6 +371,10 @@
                   }
                 ]
               },
+              "allow_navigation": {
+                "type": "object",
+                "description": "A viewport that accepts camera mouse gestures during a restricted step. Ordinary left clicks still use the step's click rules."
+              },
               "action": {
                 "anyOf": [
                   {
@@ -431,7 +435,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Optional prerequisite project resource paths, e.g. maps/practice.vmap. Opened read-only through the editor after capturing the rollback checkpoint; no asset contents are changed."
+          "description": "Optional prerequisite project resource paths, e.g. scenes/example.scene or materials/example.vmat (legacy .vmap also supported on engines with Hammer). Opened read-only through the editor after capturing the rollback checkpoint; no asset contents are changed."
         }
       },
       "required": [

@@ -14,6 +14,12 @@ Check(GuideCompatibility.NodeId(new PointerNode())==-8192,"Oldest wrappers use d
 Check(GuideCompatibility.HammerModified(typeof(PublicHammer))==true,"Public Hammer dirty state");
 Check(GuideCompatibility.HammerModified(typeof(LegacyHammer))==true,"Legacy native Hammer dirty state");
 Check(GuideCompatibility.HammerModified(typeof(NoHammerApi))==null,"Unavailable dirty state remains unknown");
+Check(GuideCompatibility.HammerModified(null)==null,"Null Hammer type returns unknown");
+Check(!GuideCompatibility.HammerAvailable,"Hammer is detected as absent when Sandbox.Tools is not loaded");
+Check(!GuideCompatibility.IsMapNode(new PublicNode(),out _,out _),"IsMapNode safely returns false without Hammer");
+Check(!GuideCompatibility.IsHammerWindowActive(),"IsHammerWindowActive safely returns false without Hammer");
+Check(!GuideCompatibility.TryGetActiveHammerMap(out _,out _),"TryGetActiveHammerMap safely returns false without Hammer");
+Check(GuideCompatibility.ReadHammerContext(new JsonArray())==null,"ReadHammerContext safely returns null without Hammer");
 var build=JsonNode.Parse(System.IO.File.ReadAllText(args[0])).AsObject();
 Dictionary<string,string> Modules(JsonObject value)=>value.ToDictionary(p=>p.Key,p=>p.Value.GetValue<string>(),StringComparer.OrdinalIgnoreCase);
 Check(GuideCompatibility.QtProfile(build,Modules(build["modules"].AsObject()))=="build","Exact build Qt module set");
